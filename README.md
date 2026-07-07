@@ -58,13 +58,13 @@ The installer backs up existing launcher/code files and does not overwrite `prov
 
 ## Self Tests
 
-Safe self-test without launching Codex or writing Codex config:
+Safe self-test without launching Codex or writing your real Codex config/state:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex-provider-plus-codex.ps1 -SelfTest -AdminPort 17858 -RelayPort 17859 -NoBrowser
 ```
 
-Live injection test without changing the selected model/config:
+Live injection test without changing your real selected model/config:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex-provider-plus-codex.ps1 -LiveInjectTest -AdminPort 17858 -RelayPort 17859 -DebugPort 19230 -NoBrowser
@@ -73,6 +73,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex-provider-plu
 ## Profile Data
 
 `profiles.json` can contain real API keys and is intentionally ignored by git. Use `provider-plus/profiles.example.json` as a template.
+
+Set `CODEX_PROVIDER_PLUS_CODEX_HOME` to point the relay at a non-default Codex home, or `CODEX_PROVIDER_PLUS_APP_DIR` to point only the Provider Plus state directory elsewhere.
 
 For Chat Completions slots, Codex is configured with `wire_api = "responses"` and points at the local relay. The relay converts Codex `/v1/responses` requests to upstream `/v1/chat/completions`, then converts the upstream response or SSE stream back to Responses API events.
 

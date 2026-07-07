@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-CODEX_HOME = Path.home() / ".codex"
-APP_DIR = CODEX_HOME / "provider-plus"
+CODEX_HOME = Path(os.environ.get("CODEX_PROVIDER_PLUS_CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+APP_DIR = Path(os.environ.get("CODEX_PROVIDER_PLUS_APP_DIR") or (CODEX_HOME / "provider-plus")).expanduser()
 LOG_DIR = APP_DIR / "logs"
 STATE_PATH = APP_DIR / "profiles.json"
 CONFIG_PATH = CODEX_HOME / "config.toml"

@@ -76,4 +76,25 @@ if (-not $SelfTest) {
 }
 Write-Host "Script:        $Relay"
 
-& $python @argsList
+$previousCodexHome = $env:CODEX_PROVIDER_PLUS_CODEX_HOME
+$testCodexHome = $null
+if ($SelfTest -or $LiveInjectTest) {
+  $testCodexHome = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-provider-plus-test-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $testCodexHome | Out-Null
+  $env:CODEX_PROVIDER_PLUS_CODEX_HOME = $testCodexHome
+}
+
+try {
+  & $python @argsList
+} finally {
+  if ($SelfTest -or $LiveInjectTest) {
+    if ($null -eq $previousCodexHome) {
+      Remove-Item Env:CODEX_PROVIDER_PLUS_CODEX_HOME -ErrorAction SilentlyContinue
+    } else {
+      $env:CODEX_PROVIDER_PLUS_CODEX_HOME = $previousCodexHome
+    }
+    if ($testCodexHome -and (Test-Path -LiteralPath $testCodexHome)) {
+      Remove-Item -LiteralPath $testCodexHome -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
