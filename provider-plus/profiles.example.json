@@ -1,0 +1,28 @@
+{
+  "profiles": [
+    {
+      "id": "example-responses",
+      "name": "Example Responses Provider",
+      "protocol": "responses",
+      "provider_type": "openai-compatible",
+      "base_url": "https://example.invalid/v1",
+      "api_key": "sk-your-key-here",
+      "model": "gpt-5.5",
+      "reasoning_style": "default",
+      "created": "2026-01-01T00:00:00Z",
+      "updated": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "example-chat-completions",
+      "name": "Example Chat Completions Provider",
+      "protocol": "chat",
+      "provider_type": "openai-compatible",
+      "base_url": "https://example.invalid/v1",
+      "api_key": "sk-your-key-here",
+      "model": "claude-sonnet-4-6",
+      "reasoning_style": "default",
+      "created": "2026-01-01T00:00:00Z",
+      "updated": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
