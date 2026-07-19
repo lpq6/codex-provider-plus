@@ -4,7 +4,8 @@ param(
   [int]$DebugPort = 19229,
   [switch]$NoBrowser,
   [switch]$SelfTest,
-  [switch]$LiveInjectTest
+  [switch]$LiveInjectTest,
+  [switch]$KeepExistingCodex
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +48,11 @@ if (-not $python) {
   throw 'Python was not found. Install Python or set PYTHON to python.exe.'
 }
 
+if (-not $SelfTest -and -not $LiveInjectTest -and -not $KeepExistingCodex) {
+  Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Stop-Process -Force
+  Start-Sleep -Milliseconds 800
+}
+
 $argsList = @(
   $Relay,
   '--admin-port', [string]$AdminPort,
@@ -66,7 +72,7 @@ if ($SelfTest) {
 } elseif ($LiveInjectTest) {
   Write-Host "Running Codex Provider Plus live native injection test"
 } else {
-  Write-Host "Starting Codex Provider Plus with native model-list injection"
+  Write-Host "Starting Codex Provider Plus with AUMID/CDP model injection"
 }
 Write-Host "Admin UI:      http://127.0.0.1:$AdminPort/"
 Write-Host "Relay API:     http://127.0.0.1:$RelayPort/v1"

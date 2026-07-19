@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable
 
 
@@ -31,6 +33,7 @@ LOG_DIR = APP_DIR / "logs"
 STATE_PATH = APP_DIR / "profiles.json"
 CONFIG_PATH = CODEX_HOME / "config.toml"
 AUTH_PATH = CODEX_HOME / "auth.json"
+MODELS_CACHE_PATH = CODEX_HOME / "models_cache.json"
 LEGACY_PROVIDER_ROOT = CODEX_HOME / "provider-profiles"
 LOCAL_API_KEY = "sk-codex-provider-plus-local"
 DEFAULT_MODEL_WHITELIST = [
@@ -971,6 +974,7 @@ def model_catalog() -> dict[str, Any]:
                 }
             )
     models = sorted(set([m for m in models if m]))
+    sync_model_cache(models)
     return {
         "status": "ok",
         "model": (active or {}).get("model") or current.get("model") or (models[0] if models else ""),
@@ -983,6 +987,41 @@ def model_catalog() -> dict[str, Any]:
     }
 
 
+def sync_model_cache(models: list[str]) -> None:
+    """Add configured provider models to the local Codex picker cache."""
+    if not models or not MODELS_CACHE_PATH.exists():
+        return
+    cache = load_json(MODELS_CACHE_PATH, {})
+    if not isinstance(cache, dict) or not isinstance(cache.get("models"), list):
+        return
+    entries = cache["models"]
+    existing = {str(item.get("slug")) for item in entries if isinstance(item, dict) and item.get("slug")}
+    template = next((item for item in entries if isinstance(item, dict) and str(item.get("slug", "")).startswith("gpt-")), None)
+    if not template:
+        return
+    additions = []
+    for model in models:
+        model = str(model).strip()
+        if not model or model in existing or model.lower().startswith("gpt-"):
+            continue
+        item = copy.deepcopy(template)
+        item["slug"] = model
+        item["display_name"] = model
+        item["description"] = "Custom provider model managed by Codex Provider Plus."
+        item["visibility"] = "list"
+        item["supported_in_api"] = True
+        item["upgrade"] = None
+        item["availability_nux"] = None
+        item["priority"] = 100
+        entries.append(item)
+        existing.add(model)
+        additions.append(model)
+    if additions:
+        backup = MODELS_CACHE_PATH.with_name(MODELS_CACHE_PATH.name + ".bak.provider-plus")
+        if not backup.exists():
+            shutil.copy2(MODELS_CACHE_PATH, backup)
+        atomic_write_json(MODELS_CACHE_PATH, cache)
+        log(f"added {len(additions)} custom models to models_cache.json: {', '.join(additions)}")
 def apply_profile_to_codex(profile: dict[str, Any], admin_port: int, relay_port: int) -> dict[str, Any]:
     config_backup = backup_file(CONFIG_PATH, "apply")
     auth_backup = backup_file(AUTH_PATH, "apply")
@@ -1491,14 +1530,54 @@ def find_codex_exe() -> str:
     raise RuntimeError("Codex.exe not found")
 
 
+def find_codex_aumid() -> str:
+    command = (
+        "$p=Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1;"
+        "if($p){Write-Output ($p.PackageFamilyName + '!App')}"
+    )
+    out = subprocess.check_output(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=20,
+    ).strip()
+    if not out:
+        raise RuntimeError("OpenAI.Codex AppUserModelId not found")
+    return out
+
+
 def launch_codex(debug_port: int, extra_env: dict[str, str] | None = None) -> subprocess.Popen[Any]:
-    exe = find_codex_exe()
-    args = [exe, f"--remote-debugging-port={debug_port}", "--remote-allow-origins=*"]
-    log(f"launching Codex with CDP on {debug_port}: {exe}")
+    aumid = find_codex_aumid()
+    arguments = f"--remote-debugging-port={debug_port} --remote-allow-origins=*"
+    activation = r'''
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IApplicationActivationManager { int ActivateApplication(string appUserModelId, string arguments, uint options, out uint processId); int ActivateForFile(string appUserModelId, IntPtr itemArray, string verb, out uint processId); int ActivateForProtocol(string appUserModelId, IntPtr itemArray, out uint processId); }
+[ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"), ClassInterface(ClassInterfaceType.None)] class ApplicationActivationManagerClass {}
+public static class ProviderPlusAppLauncher { public static uint Launch(string id, string args) { var m=(IApplicationActivationManager)new ApplicationActivationManagerClass(); uint p; int hr=m.ActivateApplication(id,args,0,out p); if(hr<0) Marshal.ThrowExceptionForHR(hr); return p; } }
+'''
+    script = (
+        "Add-Type -TypeDefinition @'\n" + activation + "\n'@; "
+        "$p=[ProviderPlusAppLauncher]::Launch(" + json.dumps(aumid) + "," + json.dumps(arguments) + "); "
+        "Write-Output $p"
+    )
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
-    return subprocess.Popen(args, cwd=str(Path(exe).parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        text=True,
+        capture_output=True,
+        timeout=30,
+        env=env,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "AppUserModelId activation failed")
+    pid_text = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "0"
+    pid = int(pid_text)
+    log(f"launched Codex through AppUserModelId {aumid} (pid={pid}, cdp={debug_port})")
+    return SimpleNamespace(pid=pid)  # type: ignore[return-value]
 
 
 def http_json(url: str, timeout: int = 3) -> Any:
@@ -1842,6 +1921,7 @@ def main(argv: list[str]) -> int:
     STORE.data["admin_port"] = args.admin_port
     STORE.data["relay_port"] = args.relay_port
     STORE.save()
+    model_catalog()
     if args.init_only:
         print(str(STATE_PATH))
         return 0
