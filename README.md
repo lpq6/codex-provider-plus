@@ -27,11 +27,15 @@ Run directly from the cloned repository:
 .\bin\codex-provider-plus.cmd
 ```
 
+This starts only the admin UI and relay. It does not close or relaunch Codex Desktop.
+
 Run with Codex Desktop native model-list injection:
 
 ```powershell
 .\bin\codex-provider-plus-codex.cmd
 ```
+
+The native-injection launcher validates the installed Store package first, then closes and relaunches Codex Desktop with CDP enabled. Use it when custom models must appear in the native model picker.
 
 Default endpoints:
 

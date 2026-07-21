@@ -28,6 +28,17 @@ function Find-Relay {
   throw "Missing provider-plus relay.py. Run install.ps1 or launch from the repository checkout."
 }
 
+function Get-CodexAppUserModelId {
+  $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $package) {
+    throw 'OpenAI Codex Store package was not found; ChatGPT was left running.'
+  }
+  if ($package.Status -ne 'Ok') {
+    throw "OpenAI Codex package status is '$($package.Status)'; ChatGPT was left running."
+  }
+  return "$($package.PackageFamilyName)!App"
+}
+
 $Relay = Find-Relay
 
 $pythonCandidates = @()
@@ -49,6 +60,8 @@ if (-not $python) {
 }
 
 if (-not $SelfTest -and -not $LiveInjectTest -and -not $KeepExistingCodex) {
+  $appUserModelId = Get-CodexAppUserModelId
+  Write-Host "Validated Codex package: $appUserModelId"
   Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 800
 }
