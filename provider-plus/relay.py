@@ -34,8 +34,13 @@ STATE_PATH = APP_DIR / "profiles.json"
 CONFIG_PATH = CODEX_HOME / "config.toml"
 AUTH_PATH = CODEX_HOME / "auth.json"
 MODELS_CACHE_PATH = CODEX_HOME / "models_cache.json"
+CUSTOM_MODELS_PATH = CODEX_HOME / "custom-models.json"
 LEGACY_PROVIDER_ROOT = CODEX_HOME / "provider-profiles"
 LOCAL_API_KEY = "sk-codex-provider-plus-local"
+MODEL_CACHE_REFRESH_SECONDS = 240.0
+MODEL_CACHE_LOCK = threading.Lock()
+MODEL_CACHE_LAST_WRITE_MONOTONIC = 0.0
+READ_ONLY_TEST_MODE = any(flag in sys.argv for flag in ("--self-test", "--live-inject-test"))
 DEFAULT_MODEL_WHITELIST = [
     "claude-sonnet-4-6",
     "claude-opus-4-7",
@@ -163,7 +168,7 @@ def set_root_string(text: str, key: str, value: str) -> str:
     head_end = first_section.start() if first_section else len(text)
     head = text[:head_end]
     tail = text[head_end:]
-    pattern = rf'(?m)^\s*{re.escape(key)}\s*=\s*(?:"[^"]*"|\'[^\']*\')\s*$'
+    pattern = rf'(?m)^[ \t]*{re.escape(key)}[ \t]*=[ \t]*(?:"[^"]*"|\'[^\']*\')[ \t]*$'
     if re.search(pattern, head):
         head = re.sub(pattern, line, head, count=1)
     else:
@@ -183,7 +188,7 @@ def set_section_string(text: str, section: str, key: str, value: str) -> str:
             text += "\n"
         return text + f"\n{header}\n{line}\n"
     block = m.group(0)
-    pattern = rf'(?m)^\s*{re.escape(key)}\s*=\s*(?:"[^"]*"|\'[^\']*\')\s*$'
+    pattern = rf'(?m)^[ \t]*{re.escape(key)}[ \t]*=[ \t]*(?:"[^"]*"|\'[^\']*\')[ \t]*$'
     if re.search(pattern, block):
         block = re.sub(pattern, line, block, count=1)
     else:
@@ -203,7 +208,7 @@ def set_section_bool(text: str, section: str, key: str, value: bool) -> str:
             text += "\n"
         return text + f"\n{header}\n{line}\n"
     block = m.group(0)
-    pattern = rf"(?m)^\s*{re.escape(key)}\s*=\s*(?:true|false)\s*$"
+    pattern = rf"(?m)^[ \t]*{re.escape(key)}[ \t]*=[ \t]*(?:true|false)[ \t]*$"
     if re.search(pattern, block):
         block = re.sub(pattern, line, block, count=1)
     else:
@@ -246,7 +251,7 @@ class StateStore:
         changed = self.import_legacy_profiles(data)
         if self.align_active_to_current_config(data):
             changed = True
-        if changed or not self.path.exists():
+        if (changed or not self.path.exists()) and not READ_ONLY_TEST_MODE:
             atomic_write_json(self.path, data)
         return data
 
@@ -264,6 +269,26 @@ class StateStore:
             if profile.get("id") == active_id or profile.get("name") == active_id:
                 return profile
         return None
+
+    def resolve_model(self, model: str) -> dict[str, Any] | None:
+        """Resolve a native picker model to the matching provider profile."""
+        requested = (model or "").strip()
+        active = self.active()
+        if not requested or (active and active.get("model") == requested):
+            return active
+        # GPT model ids are shared by many saved slots. The explicitly active
+        # ConfigBox slot must win instead of selecting an arbitrary duplicate.
+        if requested.lower().startswith("gpt-"):
+            return active
+        matches = [
+            profile
+            for profile in self.data.get("profiles") or []
+            if str(profile.get("model") or "").strip() == requested
+        ]
+        if not matches:
+            return active
+        matches.sort(key=lambda profile: str(profile.get("updated") or profile.get("created") or ""), reverse=True)
+        return matches[0]
 
     def find(self, profile_id_or_name: str) -> dict[str, Any] | None:
         needle = (profile_id_or_name or "").strip()
@@ -341,28 +366,43 @@ class StateStore:
             try:
                 parsed = parse_provider_toml(provider_toml)
                 profile_id = safe_profile_id(slot_dir.name)
-                if profile_id in existing_ids or slot_dir.name in existing_names:
-                    continue
                 profile_text = ""
                 profile_path = slot_dir / "profile.toml"
                 if profile_path.exists():
                     profile_text = profile_path.read_text(encoding="utf-8-sig", errors="replace")
                 model = toml_get_string(profile_text, "model") or read_current_config().get("model") or "gpt-5.5"
                 protocol = "responses" if parsed.get("wire_api") == "responses" else "chat"
-                target.setdefault("profiles", []).append(
-                    {
-                        "id": profile_id,
-                        "name": slot_dir.name,
-                        "provider_type": "imported",
-                        "protocol": protocol,
-                        "base_url": normalize_base_url(parsed.get("base_url", "")),
-                        "api_key": parsed.get("api_key", ""),
-                        "model": model,
-                        "reasoning_style": "auto",
-                        "created": now_iso(),
-                        "updated": now_iso(),
-                    }
+                candidate = {
+                    "id": profile_id,
+                    "name": slot_dir.name,
+                    "provider_type": "imported",
+                    "protocol": protocol,
+                    "base_url": normalize_base_url(parsed.get("base_url", "")),
+                    "api_key": parsed.get("api_key", ""),
+                    "model": model,
+                    "reasoning_style": "auto",
+                }
+                existing = next(
+                    (
+                        profile
+                        for profile in target.get("profiles") or []
+                        if profile.get("id") == profile_id or profile.get("name") == slot_dir.name
+                    ),
+                    None,
                 )
+                if existing:
+                    if existing.get("provider_type") == "imported" and any(existing.get(key) != value for key, value in candidate.items()):
+                        created = existing.get("created") or now_iso()
+                        existing.update(candidate)
+                        existing["created"] = created
+                        existing["updated"] = now_iso()
+                        changed = True
+                    continue
+                candidate["created"] = now_iso()
+                candidate["updated"] = now_iso()
+                target.setdefault("profiles", []).append(candidate)
+                existing_ids.add(profile_id)
+                existing_names.add(slot_dir.name)
                 changed = True
             except Exception as exc:
                 log(f"failed to import legacy profile {slot_dir}: {exc}")
@@ -952,6 +992,8 @@ def fetch_models(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 def model_catalog() -> dict[str, Any]:
+    if not READ_ONLY_TEST_MODE:
+        STORE.import_legacy_profiles()
     current = read_current_config()
     active = STORE.active()
     models: list[str] = []
@@ -960,6 +1002,10 @@ def model_catalog() -> dict[str, Any]:
         if value:
             models.append(value)
     models.extend(DEFAULT_MODEL_WHITELIST)
+    custom_data = load_json(CUSTOM_MODELS_PATH, {})
+    custom_values = custom_data.get("models", []) if isinstance(custom_data, dict) else custom_data
+    if isinstance(custom_values, list):
+        models.extend(str(value).strip() for value in custom_values if str(value).strip())
     for profile in STORE.profiles():
         model = profile.get("model")
         if model:
@@ -974,7 +1020,8 @@ def model_catalog() -> dict[str, Any]:
                 }
             )
     models = sorted(set([m for m in models if m]))
-    sync_model_cache(models)
+    if not READ_ONLY_TEST_MODE:
+        sync_model_cache(models)
     return {
         "status": "ok",
         "model": (active or {}).get("model") or current.get("model") or (models[0] if models else ""),
@@ -989,47 +1036,94 @@ def model_catalog() -> dict[str, Any]:
 
 def sync_model_cache(models: list[str]) -> None:
     """Add configured provider models to the local Codex picker cache."""
+    global MODEL_CACHE_LAST_WRITE_MONOTONIC
     if not models or not MODELS_CACHE_PATH.exists():
         return
-    cache = load_json(MODELS_CACHE_PATH, {})
-    if not isinstance(cache, dict) or not isinstance(cache.get("models"), list):
-        return
-    entries = cache["models"]
-    existing = {str(item.get("slug")) for item in entries if isinstance(item, dict) and item.get("slug")}
-    template = next((item for item in entries if isinstance(item, dict) and str(item.get("slug", "")).startswith("gpt-")), None)
-    if not template:
-        return
-    additions = []
-    for model in models:
-        model = str(model).strip()
-        if not model or model in existing or model.lower().startswith("gpt-"):
+    with MODEL_CACHE_LOCK:
+        cache = load_json(MODELS_CACHE_PATH, {})
+        if not isinstance(cache, dict) or not isinstance(cache.get("models"), list):
+            return
+        entries = cache["models"]
+        existing = {str(item.get("slug")) for item in entries if isinstance(item, dict) and item.get("slug")}
+        template = next((item for item in entries if isinstance(item, dict) and str(item.get("slug", "")).startswith("gpt-")), None)
+        if not template:
+            return
+        additions = []
+        for model in models:
+            model = str(model).strip()
+            if not model or model in existing:
+                continue
+            item = copy.deepcopy(template)
+            item["slug"] = model
+            item["display_name"] = model
+            item["description"] = "Custom provider model managed by Codex Provider Plus."
+            item["visibility"] = "list"
+            item["supported_in_api"] = True
+            item["upgrade"] = None
+            item["availability_nux"] = None
+            item["priority"] = 100
+            entries.append(item)
+            existing.add(model)
+            additions.append(model)
+        # Codex validates both the whole CLI version and a five-minute cache
+        # freshness window. Refresh at most once every four minutes so the
+        # picker stays valid without rewriting the 1 MB cache on every poll.
+        version = detect_codex_cache_version()
+        metadata_changed = cache.get("client_version") != version
+        now_monotonic = time.monotonic()
+        refresh_due = now_monotonic - MODEL_CACHE_LAST_WRITE_MONOTONIC >= MODEL_CACHE_REFRESH_SECONDS
+        cache["client_version"] = version
+        cache["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if additions or metadata_changed or refresh_due:
+            backup = MODELS_CACHE_PATH.with_name(MODELS_CACHE_PATH.name + ".bak.provider-plus")
+            if not backup.exists():
+                shutil.copy2(MODELS_CACHE_PATH, backup)
+            atomic_write_json(MODELS_CACHE_PATH, cache)
+            MODEL_CACHE_LAST_WRITE_MONOTONIC = now_monotonic
+            log(
+                f"synchronized models_cache.json for Codex {version}; "
+                f"added {len(additions)} models: {', '.join(additions) if additions else '(none)'}"
+            )
+
+
+def detect_codex_cache_version() -> str:
+    """Return the whole Codex CLI version used by models-cache validation."""
+    override = str(os.environ.get("CODEX_PROVIDER_PLUS_CACHE_VERSION") or "").strip()
+    if re.fullmatch(r"\d+\.\d+\.\d+", override):
+        return override
+    candidates = [shutil.which("codex"), str(Path.home() / ".local" / "bin" / "codex.cmd")]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
             continue
-        item = copy.deepcopy(template)
-        item["slug"] = model
-        item["display_name"] = model
-        item["description"] = "Custom provider model managed by Codex Provider Plus."
-        item["visibility"] = "list"
-        item["supported_in_api"] = True
-        item["upgrade"] = None
-        item["availability_nux"] = None
-        item["priority"] = 100
-        entries.append(item)
-        existing.add(model)
-        additions.append(model)
-    if additions:
-        backup = MODELS_CACHE_PATH.with_name(MODELS_CACHE_PATH.name + ".bak.provider-plus")
-        if not backup.exists():
-            shutil.copy2(MODELS_CACHE_PATH, backup)
-        atomic_write_json(MODELS_CACHE_PATH, cache)
-        log(f"added {len(additions)} custom models to models_cache.json: {', '.join(additions)}")
+        try:
+            if os.name == "nt" and candidate.lower().endswith((".cmd", ".bat")):
+                command = ["cmd.exe", "/d", "/c", candidate, "--version"]
+            else:
+                command = [candidate, "--version"]
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=8, check=False)
+            match = re.search(r"(\d+\.\d+\.\d+)", (completed.stdout or "") + "\n" + (completed.stderr or ""))
+            if match:
+                return match.group(1)
+        except Exception:
+            continue
+    # Current Desktop 26.715.9868.0 embeds codex-cli 0.145.x.  The environment
+    # override above keeps this explicit fallback replaceable after upgrades.
+    return "0.145.0"
+def codex_route_for_profile(profile: dict[str, Any], relay_port: int) -> tuple[str, str, bool]:
+    protocol = profile.get("protocol") or "chat"
+    # Responses-compatible providers work best as direct Codex endpoints.
+    # Only Chat Completions-style providers need the local response adapter.
+    use_relay = protocol != "responses"
+    configured_base = f"http://127.0.0.1:{relay_port}/v1" if use_relay else normalize_base_url(profile.get("base_url", ""))
+    configured_key = LOCAL_API_KEY if use_relay else (profile.get("api_key") or LOCAL_API_KEY)
+    return configured_base, configured_key, use_relay
+
+
 def apply_profile_to_codex(profile: dict[str, Any], admin_port: int, relay_port: int) -> dict[str, Any]:
     config_backup = backup_file(CONFIG_PATH, "apply")
     auth_backup = backup_file(AUTH_PATH, "apply")
     text = CONFIG_PATH.read_text(encoding="utf-8-sig", errors="replace") if CONFIG_PATH.exists() else ""
-    protocol = profile.get("protocol") or "chat"
-    use_relay = protocol in ("chat", "anthropic", "gemini")
-    configured_base = f"http://127.0.0.1:{relay_port}/v1" if use_relay else normalize_base_url(profile.get("base_url", ""))
-    configured_key = LOCAL_API_KEY if use_relay else (profile.get("api_key") or LOCAL_API_KEY)
+    configured_base, configured_key, use_relay = codex_route_for_profile(profile, relay_port)
     model = profile.get("model") or "gpt-5.5"
     text = set_root_string(text, "model_provider", "custom")
     text = set_root_string(text, "model", model)
@@ -1058,11 +1152,26 @@ def apply_profile_to_codex(profile: dict[str, Any], admin_port: int, relay_port:
     }
 
 
+def normalize_responses_request(profile: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    result = dict(payload)
+    profile_model = str(profile.get("model") or "").strip()
+    if profile_model:
+        result["model"] = profile_model
+    model = str(result.get("model") or "").lower()
+    if model.startswith("claude-"):
+        removed_reasoning = result.pop("reasoning", None)
+        result.pop("reasoning_effort", None)
+        if removed_reasoning is not None:
+            log(f"removed incompatible Claude reasoning payload for {model}")
+    return result
+
+
 def proxy_responses(profile: dict[str, Any], payload: dict[str, Any], handler: BaseHTTPRequestHandler) -> None:
     protocol = profile.get("protocol") or "chat"
     if protocol == "responses":
         url = join_url(profile.get("base_url", ""), "/responses")
-        forward_stream(profile, url, payload, handler, expect_sse=bool(payload.get("stream")))
+        normalized_payload = normalize_responses_request(profile, payload)
+        forward_stream(profile, url, normalized_payload, handler, expect_sse=bool(normalized_payload.get("stream")))
         return
     chat_payload = responses_to_chat_request(payload, profile)
     url = join_url(profile.get("base_url", ""), "/chat/completions")
@@ -1188,34 +1297,58 @@ INJECT_JS = r"""
   if (window.__codexProviderPlusModelUnlockInstalled) return;
   window.__codexProviderPlusModelUnlockInstalled = true;
   const helperBase = window.__CODEX_PROVIDER_PLUS_HELPER__ || "http://127.0.0.1:17856";
+  const catalogStorageKey = "codex-provider-plus-model-catalog-v1";
+  const reloadStorageKey = "codex-provider-plus-model-catalog-reload-v1";
   let catalog = { models: [], model: "", default_model: "", provider_name: "Codex Provider Plus" };
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(catalogStorageKey) || "null");
+    if (stored && typeof stored === "object" && Array.isArray(stored.models)) catalog = stored;
+  } catch {}
   let lastLoad = 0;
+  let refreshInFlight = false;
 
   function unique(values) {
     return [...new Set((values || []).map((value) => String(value || "").trim()).filter(Boolean))];
   }
 
+  function catalogSignature(value) {
+    return unique([value?.model, value?.default_model, ...(value?.models || [])]).sort().join("\n");
+  }
+
+  function persistCatalog(value) {
+    try { sessionStorage.setItem(catalogStorageKey, JSON.stringify(value)); } catch {}
+  }
+
   async function loadCatalog(force = false) {
     const embedded = window.__CODEX_PROVIDER_PLUS_MODEL_CATALOG__;
     if (embedded && typeof embedded === "object" && Array.isArray(embedded.models) && embedded.models.length) {
-      catalog = embedded;
+      catalog = { ...embedded, models: unique([...(catalog.models || []), ...(embedded.models || [])]) };
       catalog.models = unique([catalog.model, catalog.default_model, ...(catalog.models || [])]);
       window.__codexProviderPlusModelCatalog = catalog;
+      persistCatalog(catalog);
       lastLoad = Date.now();
       if (!force) return catalog;
     }
     if (!force && Date.now() - lastLoad < 8000 && catalog.models.length) return catalog;
     try {
-      const response = await fetch(`${helperBase}/codex-model-catalog`, { cache: "no-store" });
-      const data = await response.json();
+      const previousSignature = catalogSignature(catalog);
+      const response = await originalFetch(`${helperBase}/codex-model-catalog`, { cache: "no-store" });
+      const data = await originalJson.call(response);
       catalog = data && typeof data === "object" ? data : catalog;
       catalog.models = unique([catalog.model, catalog.default_model, ...(catalog.models || [])]);
+      const nextSignature = catalogSignature(catalog);
+      persistCatalog(catalog);
+      if (lastLoad && previousSignature !== nextSignature && sessionStorage.getItem(reloadStorageKey) !== nextSignature) {
+        sessionStorage.setItem(reloadStorageKey, nextSignature);
+        setTimeout(() => location.reload(), 100);
+      }
       lastLoad = Date.now();
     } catch (error) {
       if (embedded && typeof embedded === "object" && Array.isArray(embedded.models)) {
         catalog = embedded;
         catalog.models = unique([catalog.model, catalog.default_model, ...(catalog.models || [])]);
         window.__codexProviderPlusModelCatalog = catalog;
+        persistCatalog(catalog);
         lastLoad = Date.now();
         return catalog;
       }
@@ -1359,9 +1492,19 @@ INJECT_JS = r"""
     }
   }
 
-  loadCatalog(true).then(() => {
-    patchDomOptions();
-    setInterval(patchDomOptions, 1500);
+  async function refreshCatalogAndDom() {
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    try {
+      await loadCatalog(true);
+      patchDomOptions();
+    } finally {
+      refreshInFlight = false;
+    }
+  }
+
+  refreshCatalogAndDom().then(() => {
+    setInterval(refreshCatalogAndDom, 3000);
     console.info("[ProviderPlus] Codex native model whitelist installed", catalog.models);
   });
 })();
@@ -1380,26 +1523,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         try:
-            path = urllib.parse.urlparse(self.path).path
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path
             if path in ("/", "/index.html"):
                 send_raw(self, HTML.encode("utf-8"), 200, "text/html; charset=utf-8")
             elif path == "/inject.js":
                 script = INJECT_JS.replace("http://127.0.0.1:17856", f"http://127.0.0.1:{getattr(self.server, 'admin_port', 17856)}")
                 send_raw(self, script.encode("utf-8"), 200, "application/javascript; charset=utf-8")
             elif path == "/codex-model-catalog":
-                send_json(self, model_catalog())
+                catalog = model_catalog()
+                catalog["native_injection"] = bool(getattr(self.server, "native_injection", False))
+                send_json(self, catalog)
             elif path == "/api/status":
                 self.api_status()
             elif path == "/api/export":
                 send_json(self, STORE.data)
             elif path == "/v1/models":
-                profile = STORE.active()
-                if not profile:
-                    send_json(self, {"object": "list", "data": []})
+                query = urllib.parse.parse_qs(parsed_url.query)
+                if "client_version" in query:
+                    # Codex app-server expects its rich ModelsResponse schema,
+                    # not the OpenAI-compatible {object,data} schema used by
+                    # ConfigBox's ordinary /v1/models probe.
+                    model_catalog()
+                    cache = load_json(MODELS_CACHE_PATH, {})
+                    entries = cache.get("models", []) if isinstance(cache, dict) else []
+                    send_json(self, {"models": entries if isinstance(entries, list) else []})
                 else:
-                    result = fetch_models(profile)
-                    data = [{"id": m, "object": "model", "created": 0, "owned_by": profile.get("provider_type") or "custom"} for m in result.get("models", [])]
-                    send_json(self, {"object": "list", "data": data})
+                    profile = STORE.active()
+                    if not profile:
+                        send_json(self, {"object": "list", "data": []})
+                    else:
+                        result = fetch_models(profile)
+                        data = [{"id": m, "object": "model", "created": 0, "owned_by": profile.get("provider_type") or "custom"} for m in result.get("models", [])]
+                        send_json(self, {"object": "list", "data": data})
             else:
                 send_json(self, {"error": "not found"}, 404)
         except Exception as exc:
@@ -1410,11 +1566,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = urllib.parse.urlparse(self.path).path
             if path == "/v1/responses":
-                profile = STORE.active()
+                payload = read_body_json(self)
+                requested_model = str(payload.get("model") or "")
+                profile = STORE.resolve_model(requested_model)
                 if not profile:
                     send_json(self, {"error": {"message": "No active provider-plus profile. Open http://127.0.0.1:17856/ and apply one.", "type": "configuration_error"}}, 400)
                     return
-                payload = read_body_json(self)
+                active = STORE.active()
+                if active and profile.get("id") != active.get("id"):
+                    log(f"auto-routed model {requested_model} to profile {profile.get('id') or profile.get('name')}")
                 proxy_responses(profile, payload, self)
             elif path == "/api/profile/save":
                 profile = STORE.upsert(read_body_json(self))
@@ -1457,6 +1617,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/import-legacy":
                 changed = STORE.import_legacy_profiles()
                 send_json(self, {"ok": True, "changed": changed})
+            elif path == "/api/enable-native-injection":
+                self.server.native_injection = True  # type: ignore[attr-defined]
+                debug_port = int(getattr(self.server, "debug_port", 19229))
+                launch_and_inject_codex(debug_port, getattr(self.server, "admin_port", 17856), stop_existing=True)
+                send_json(self, {"ok": True, "native_injection": True, "debug_port": debug_port, "state": "launching"})
             else:
                 send_json(self, {"error": "not found"}, 404)
         except Exception as exc:
@@ -1489,6 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "admin_port": getattr(self.server, "admin_port", 17856),
                 "relay_port": getattr(self.server, "relay_port", 18081),
+                "debug_port": getattr(self.server, "debug_port", 19229),
+                "native_injection": bool(getattr(self.server, "native_injection", False)),
                 "current": {**current, "api_key_masked": mask_secret(current.get("api_key"))},
                 "profiles": profiles,
             },
@@ -1502,6 +1669,8 @@ def serve(port: int, admin_port: int, relay_port: int) -> ThreadingHTTPServer:
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.admin_port = admin_port  # type: ignore[attr-defined]
     httpd.relay_port = relay_port  # type: ignore[attr-defined]
+    httpd.debug_port = 19229  # type: ignore[attr-defined]
+    httpd.native_injection = False  # type: ignore[attr-defined]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     log(f"listening on http://127.0.0.1:{port}")
@@ -1751,9 +1920,23 @@ def cdp_evaluate(debug_port: int, expression: str, timeout: int = 20) -> dict[st
             pass
 
 
-def launch_and_inject_codex(debug_port: int, admin_port: int) -> None:
+def launch_and_inject_codex(debug_port: int, admin_port: int, stop_existing: bool = False) -> None:
     def worker() -> None:
         try:
+            if stop_existing:
+                subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 800",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
             launch_codex(debug_port)
             inject_provider_plus(debug_port, admin_port)
         except Exception as exc:
@@ -1764,6 +1947,8 @@ def launch_and_inject_codex(debug_port: int, admin_port: int) -> None:
 def run_self_test(admin_port: int, relay_port: int) -> int:
     before_config = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else b""
     before_auth = AUTH_PATH.read_bytes() if AUTH_PATH.exists() else b""
+    before_state = STATE_PATH.read_bytes() if STATE_PATH.exists() else b""
+    before_cache = MODELS_CACHE_PATH.read_bytes() if MODELS_CACHE_PATH.exists() else b""
     admin: ThreadingHTTPServer | None = None
     relay: ThreadingHTTPServer | None = None
     failures: list[str] = []
@@ -1773,11 +1958,14 @@ def run_self_test(admin_port: int, relay_port: int) -> int:
         time.sleep(0.2)
         catalog = http_json(f"http://127.0.0.1:{admin_port}/codex-model-catalog", 5)
         models = catalog.get("models") if isinstance(catalog, dict) else []
+        status = http_json(f"http://127.0.0.1:{admin_port}/api/status", 5)
+        if catalog.get("native_injection") is not False or status.get("native_injection") is not False:
+            failures.append("self-test server unexpectedly reports native injection enabled")
         for required in ("claude-sonnet-4-6", "deepseek-chat", "gemini-2.5-pro", "mimo-v2.5-pro"):
             if required not in models:
                 failures.append(f"missing model in catalog: {required}")
         inject_js = urllib.request.urlopen(f"http://127.0.0.1:{admin_port}/inject.js", timeout=5).read().decode("utf-8", errors="replace")
-        for marker in ("Response.prototype.json", "/codex-model-catalog", "Codex native model whitelist"):
+        for marker in ("Response.prototype.json", "/codex-model-catalog", "Codex native model whitelist", "originalFetch", "originalJson.call"):
             if marker not in inject_js:
                 failures.append(f"inject script missing marker: {marker}")
         profile = {"model": "claude-sonnet-4-6"}
@@ -1794,6 +1982,30 @@ def run_self_test(admin_port: int, relay_port: int) -> int:
             failures.append("responses_to_chat_request did not preserve profile model")
         if not chat_req.get("tools"):
             failures.append("responses_to_chat_request did not convert tools")
+        normalized_claude = normalize_responses_request(
+            {"model": "claude-opus-4-8"},
+            {"model": "claude-opus-4-8", "input": "hello", "reasoning": {"effort": "high"}},
+        )
+        if "reasoning" in normalized_claude or "reasoning_effort" in normalized_claude:
+            failures.append("normalize_responses_request did not remove incompatible Claude reasoning")
+        if normalized_claude.get("model") != "claude-opus-4-8":
+            failures.append("normalize_responses_request did not preserve the profile model")
+        direct_base, direct_key, direct_relay = codex_route_for_profile(
+            {"protocol": "responses", "base_url": "https://example.test/v1", "api_key": "sk-direct"},
+            relay_port,
+        )
+        if direct_base != "https://example.test/v1" or direct_key != "sk-direct" or direct_relay:
+            failures.append("Responses profile did not resolve to a direct Codex route")
+        chat_base, chat_key, chat_relay = codex_route_for_profile(
+            {"protocol": "chat", "base_url": "https://chat.example.test/v1", "api_key": "sk-upstream"},
+            relay_port,
+        )
+        if chat_base != f"http://127.0.0.1:{relay_port}/v1" or chat_key != LOCAL_API_KEY or not chat_relay:
+            failures.append("Chat profile did not resolve to the local Responses adapter")
+        adjacent_sections = '[model_providers.custom]\nenv_key = "OLD"\n[projects.test]\ntrust_level = "trusted"\n'
+        adjacent_sections = set_section_string(adjacent_sections, "model_providers.custom", "env_key", "NEW")
+        if 'env_key = "NEW"\n[projects.test]' not in adjacent_sections:
+            failures.append("set_section_string joined adjacent TOML sections")
         response = chat_completion_to_response(
             {"id": "chatcmpl_test", "choices": [{"message": {"role": "assistant", "content": "OK"}}]},
             "claude-sonnet-4-6",
@@ -1810,10 +2022,16 @@ def run_self_test(admin_port: int, relay_port: int) -> int:
             failures.append(f"reasoning conversion unexpected output types: {output_types}")
         after_config = CONFIG_PATH.read_bytes() if CONFIG_PATH.exists() else b""
         after_auth = AUTH_PATH.read_bytes() if AUTH_PATH.exists() else b""
+        after_state = STATE_PATH.read_bytes() if STATE_PATH.exists() else b""
+        after_cache = MODELS_CACHE_PATH.read_bytes() if MODELS_CACHE_PATH.exists() else b""
         if before_config != after_config:
             failures.append("config.toml changed during self-test")
         if before_auth != after_auth:
             failures.append("auth.json changed during self-test")
+        if before_state != after_state:
+            failures.append("profiles.json changed during self-test")
+        if before_cache != after_cache:
+            failures.append("models_cache.json changed during self-test")
         result = {
             "ok": not failures,
             "admin_port": admin_port,
@@ -1931,6 +2149,11 @@ def main(argv: list[str]) -> int:
         return run_live_inject_test(args.admin_port, args.relay_port, args.debug_port)
     admin = serve(args.admin_port, args.admin_port, args.relay_port)
     relay = admin if args.relay_port == args.admin_port else serve(args.relay_port, args.admin_port, args.relay_port)
+    admin.debug_port = args.debug_port  # type: ignore[attr-defined]
+    admin.native_injection = args.launch_codex  # type: ignore[attr-defined]
+    if relay is not admin:
+        relay.debug_port = args.debug_port  # type: ignore[attr-defined]
+        relay.native_injection = args.launch_codex  # type: ignore[attr-defined]
     if args.launch_codex:
         launch_and_inject_codex(args.debug_port, args.admin_port)
     if not args.no_browser:

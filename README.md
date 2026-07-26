@@ -7,6 +7,9 @@ Codex Provider Plus provides:
 - A local admin UI for storing and switching custom provider slots.
 - A local Responses API relay for Chat Completions/OpenAI-compatible upstreams.
 - Optional Codex Desktop launch with native model-list injection.
+- Live import of ConfigBox slots and `%USERPROFILE%\.codex\custom-models.json`.
+- Direct Codex routing for Responses-compatible profiles; only Chat-style profiles use the local relay.
+- A refreshed Codex `models_cache.json` catalog with custom GPT/Claude/Gemini/DeepSeek/GLM/Kimi/Qwen model IDs.
 - Safe install behavior that preserves your existing `profiles.json`.
 
 ## Layout
@@ -37,6 +40,8 @@ Run with Codex Desktop native model-list injection:
 
 The native-injection launcher validates the installed Store package first, then closes and relaunches Codex Desktop with CDP enabled. Use it when custom models must appear in the native model picker.
 
+When ConfigBox is installed, Provider Plus continuously merges its current model, saved slots, and custom model list into the injected catalog. Catalog changes trigger one Codex renderer reload so a newly applied model appears in the native picker without rebuilding the MSIX again.
+
 Default endpoints:
 
 - Admin UI: `http://127.0.0.1:17856/`
@@ -62,7 +67,7 @@ The installer backs up existing launcher/code files and does not overwrite `prov
 
 ## Self Tests
 
-Safe self-test without launching Codex or writing your real Codex config/state:
+Safe self-test without launching Codex or changing `config.toml`, `auth.json`, `profiles.json`, or `models_cache.json`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex-provider-plus-codex.ps1 -SelfTest -AdminPort 17858 -RelayPort 17859 -NoBrowser
@@ -80,7 +85,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\codex-provider-plu
 
 Set `CODEX_PROVIDER_PLUS_CODEX_HOME` to point the relay at a non-default Codex home, or `CODEX_PROVIDER_PLUS_APP_DIR` to point only the Provider Plus state directory elsewhere.
 
-For Chat Completions slots, Codex is configured with `wire_api = "responses"` and points at the local relay. The relay converts Codex `/v1/responses` requests to upstream `/v1/chat/completions`, then converts the upstream response or SSE stream back to Responses API events.
+For Responses-compatible slots, Codex points directly at the selected upstream Base URL and uses its real API key. For Chat Completions slots, Codex is configured with `wire_api = "responses"` and points at the local relay. The relay converts Codex `/v1/responses` requests to upstream `/v1/chat/completions`, then converts the upstream response or SSE stream back to Responses API events.
+
+The model cache synchronizer preserves the rich Codex model schema, updates the complete CLI version and freshness timestamp, and rate-limits metadata rewrites to once every four minutes. A backup is written once as `models_cache.json.bak.provider-plus`.
 
 ## Requirements
 
